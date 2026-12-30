@@ -1,12 +1,22 @@
 package clipboard
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
+
+const clipboardTimeout = 2 * time.Second
+
+func runWithTimeout(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), clipboardTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
 
 var (
 	mu   sync.Mutex
@@ -51,26 +61,26 @@ func Write(text string) {
 func Read() string {
 	switch runtime.GOOS {
 	case "darwin":
-		out, err := exec.Command("pbpaste").Output()
+		out, err := runWithTimeout("pbpaste")
 		if err == nil {
 			return string(out)
 		}
 	case "windows":
-		out, err := exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard").Output()
+		out, err := runWithTimeout("powershell", "-NoProfile", "-Command", "Get-Clipboard")
 		if err == nil {
 			return string(out)
 		}
 	default:
 		if os.Getenv("WAYLAND_DISPLAY") != "" {
 			if _, err := exec.LookPath("wl-paste"); err == nil {
-				out, err := exec.Command("wl-paste", "-n").Output()
+				out, err := runWithTimeout("wl-paste", "-n")
 				if err == nil {
 					return string(out)
 				}
 			}
 		}
 		if _, err := exec.LookPath("xclip"); err == nil {
-			out, err := exec.Command("xclip", "-selection", "clipboard", "-o").Output()
+			out, err := runWithTimeout("xclip", "-selection", "clipboard", "-o")
 			if err == nil {
 				return string(out)
 			}

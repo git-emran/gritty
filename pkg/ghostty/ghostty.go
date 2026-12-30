@@ -161,27 +161,49 @@ func (t *Terminal) SetColors(fg, bg, cursor [3]uint8) {
 		C.uint8_t(cursor[0]), C.uint8_t(cursor[1]), C.uint8_t(cursor[2]))
 }
 
+func (t *Terminal) SetPalette16(palette [16][3]uint8) {
+	var rgb [48]C.uint8_t
+	for i := 0; i < 16; i++ {
+		rgb[i*3] = C.uint8_t(palette[i][0])
+		rgb[i*3+1] = C.uint8_t(palette[i][1])
+		rgb[i*3+2] = C.uint8_t(palette[i][2])
+	}
+	C.gritty_term_set_palette16(t.ptr, &rgb[0])
+}
+
+func (t *Terminal) Size() (int, int) {
+	var cols, rows C.uint16_t
+	if C.gritty_term_size(t.ptr, &cols, &rows) != 0 {
+		return t.cols, t.rows
+	}
+	return int(cols), int(rows)
+}
+
 func (t *Terminal) Snapshot() (Frame, error) {
+	if cols, rows := t.Size(); cols > 0 && rows > 0 {
+		t.cols, t.rows = cols, rows
+	}
 	t.ensureBuffers(t.cols, t.rows)
 	var cf C.gritty_frame
 	cf.cells = t.cells
 	cf.dirty_rows = t.dirty
-	if C.gritty_term_snapshot(t.ptr, &cf) != 0 {
+	rc := C.gritty_term_snapshot(t.ptr, &cf, C.size_t(t.cellCap), C.size_t(t.dirtyCap))
+	if rc == 1 {
+		t.cols, t.rows = int(cf.cols), int(cf.rows)
+		t.ensureBuffers(t.cols, t.rows)
+		cf.cells = t.cells
+		cf.dirty_rows = t.dirty
+		rc = C.gritty_term_snapshot(t.ptr, &cf, C.size_t(t.cellCap), C.size_t(t.dirtyCap))
+	}
+	if rc != 0 {
 		return Frame{}, errors.New("ghostty: snapshot failed")
 	}
 	cols, rows := int(cf.cols), int(cf.rows)
 	need := cols * rows
-	if cols != t.cols || rows != t.rows || need > t.cellCap || rows > t.dirtyCap {
-		t.cols, t.rows = cols, rows
-		t.ensureBuffers(cols, rows)
-		cf.cells = t.cells
-		cf.dirty_rows = t.dirty
-		if C.gritty_term_snapshot(t.ptr, &cf) != 0 {
-			return Frame{}, errors.New("ghostty: snapshot failed")
-		}
-		cols, rows = int(cf.cols), int(cf.rows)
-		need = cols * rows
+	if need > t.cellCap || rows > t.dirtyCap {
+		return Frame{}, errors.New("ghostty: snapshot buffer too small")
 	}
+	t.cols, t.rows = cols, rows
 
 	frame := Frame{
 		Cols:          cols,

@@ -151,7 +151,7 @@ gritty_term *gritty_term_new(uint16_t cols, uint16_t rows, uintptr_t host_id) {
   ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_BELL, (const void *)on_bell);
   ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)on_title);
   ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, (const void *)on_clipboard_write);
-  ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, (const void *)on_clipboard_read);
+  /* OSC 52 clipboard reads stay disabled unless a future permission prompt is added. */
   ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_XTVERSION, (const void *)on_xtversion);
 
   size_t lines = 10000;
@@ -235,7 +235,28 @@ int gritty_term_set_colors(gritty_term *t,
   return 0;
 }
 
-int gritty_term_snapshot(gritty_term *t, gritty_frame *frame) {
+int gritty_term_set_palette16(gritty_term *t, const uint8_t *rgb48) {
+  if (t == NULL || rgb48 == NULL) return -1;
+  GhosttyColorRgb pal[256];
+  if (ghostty_terminal_get(t->terminal, GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, pal) != GHOSTTY_SUCCESS) {
+    memset(pal, 0, sizeof(pal));
+  }
+  for (int i = 0; i < 16; i++) {
+    pal[i].r = rgb48[i * 3];
+    pal[i].g = rgb48[i * 3 + 1];
+    pal[i].b = rgb48[i * 3 + 2];
+  }
+  return ghostty_terminal_set(t->terminal, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, pal) == GHOSTTY_SUCCESS ? 0 : -1;
+}
+
+int gritty_term_size(gritty_term *t, uint16_t *cols, uint16_t *rows) {
+  if (t == NULL || cols == NULL || rows == NULL) return -1;
+  if (ghostty_terminal_get(t->terminal, GHOSTTY_TERMINAL_DATA_COLS, cols) != GHOSTTY_SUCCESS) return -1;
+  if (ghostty_terminal_get(t->terminal, GHOSTTY_TERMINAL_DATA_ROWS, rows) != GHOSTTY_SUCCESS) return -1;
+  return 0;
+}
+
+int gritty_term_snapshot(gritty_term *t, gritty_frame *frame, size_t cell_cap, size_t row_cap) {
   if (t == NULL || frame == NULL || frame->cells == NULL) return -1;
   if (ghostty_render_state_update(t->render, t->terminal) != GHOSTTY_SUCCESS) {
     return -1;
@@ -267,6 +288,9 @@ int gritty_term_snapshot(gritty_term *t, gritty_frame *frame) {
   ghostty_render_state_get(t->render, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
   frame->cols = cols;
   frame->rows = rows;
+  if (cell_cap < (size_t)cols * (size_t)rows || row_cap < (size_t)rows) {
+    return 1;
+  }
 
   if (frame->dirty_rows != NULL) {
     memset(frame->dirty_rows, dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL ? 1 : 0, rows);
@@ -507,6 +531,8 @@ int gritty_term_encode_mouse(gritty_term *t, int action, int button, int mods,
   ghostty_mouse_event_set_action(t->mouse_event, (GhosttyMouseAction)action);
   if (button > 0) {
     ghostty_mouse_event_set_button(t->mouse_event, (GhosttyMouseButton)button);
+  } else {
+    ghostty_mouse_event_clear_button(t->mouse_event);
   }
   ghostty_mouse_event_set_mods(t->mouse_event, (GhosttyMods)mods);
   GhosttyMousePosition pos = {.x = x, .y = y};

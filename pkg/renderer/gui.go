@@ -375,7 +375,7 @@ func NewGUIRendererWithOptions(title string, cols, rows int, fontSize float64, p
 		"NotoColorEmoji.ttf",
 	}, fontSize, 96*scale)
 	cellW, cellH, baseline := measureCell(faces.regular)
-	if pad < 4 {
+	if pad < 0 {
 		pad = 12
 	}
 	padX := maxInt(cellW, pad)
@@ -560,14 +560,8 @@ func (r *GUIRenderer) Draw(screen *ebiten.Image) {
 	pW := int(float64(w) * scale)
 	pH := int(float64(h) * scale)
 
-	fbW := r.width * r.cellW
-	fbH := r.height * r.cellH
-	availableW := maxInt(pW-2*r.viewportPadX, fbW)
-	availableH := maxInt(pH-2*r.viewportPadY, fbH)
-
 	opts := &ebiten.DrawImageOptions{}
-	offsetX := float64(r.viewportPadX + (availableW-fbW)/2)
-	offsetY := float64(r.viewportPadY + (availableH-fbH)/2)
+	offsetX, offsetY := r.framebufferOrigin(pW, pH)
 	opts.GeoM.Translate(offsetX, offsetY)
 
 	screen.DrawImage(r.framebuffer, opts)
@@ -763,11 +757,17 @@ func (r *GUIRenderer) renderTerm(t *emulator.Terminal) bool {
 
 	// Draw changed cells to GPU (outside the lock)
 	for _, job := range r.changedCells {
+		if job.x > 0 && job.y < len(r.prevBuffer) && job.x-1 < len(r.prevBuffer[job.y]) && r.prevBuffer[job.y][job.x-1].wide {
+			continue
+		}
 		r.drawCellGPU(job.x, job.y, job.snap)
 	}
 
 	if cursorChanged || cursorVisibilityChanged {
 		r.redrawFromBuffer(r.prevCursorX, r.prevCursorY)
+		if r.prevCursorX > 0 {
+			r.redrawFromBuffer(r.prevCursorX-1, r.prevCursorY)
+		}
 	}
 
 	if cursorInView && r.cursorVisible {
@@ -849,8 +849,26 @@ func (r *GUIRenderer) redrawFromBuffer(x, y int) bool {
 	if y < 0 || x < 0 || y >= len(r.prevBuffer) || x >= len(r.prevBuffer[y]) {
 		return false
 	}
+	if x > 0 && r.prevBuffer[y][x-1].wide {
+		x--
+	}
 	r.drawCellGPU(x, y, r.prevBuffer[y][x])
 	return true
+}
+
+func (r *GUIRenderer) framebufferOrigin(pW, pH int) (float64, float64) {
+	fbW := r.width * r.cellW
+	fbH := r.height * r.cellH
+	availableW := maxInt(pW-2*r.viewportPadX, fbW)
+	availableH := maxInt(pH-2*r.viewportPadY, fbH)
+	return float64(r.viewportPadX + (availableW-fbW)/2), float64(r.viewportPadY + (availableH-fbH)/2)
+}
+
+func (r *GUIRenderer) FramebufferOrigin() (int, int) {
+	w, h := ebiten.WindowSize()
+	scale := ebiten.DeviceScaleFactor()
+	x, y := r.framebufferOrigin(int(float64(w)*scale), int(float64(h)*scale))
+	return int(x), int(y)
 }
 
 func (r *GUIRenderer) drawCursorGPU(x, y int) {
@@ -868,6 +886,15 @@ func (r *GUIRenderer) drawCursorGPU(x, y int) {
 	r.framebuffer.DrawImage(r.whitePixel, opts)
 }
 
+func (r *GUIRenderer) SyncTheme(t *emulator.Terminal) {
+	if t == nil {
+		return
+	}
+	t.SetColors(r.theme.foreground, r.theme.background, r.theme.cursor)
+	t.SetPalette16(r.theme.ansi16)
+	t.RequestFullRedraw()
+}
+
 func (r *GUIRenderer) applyTheme(isDark bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -876,6 +903,8 @@ func (r *GUIRenderer) applyTheme(isDark bool) {
 	r.theme = activeTheme(isDark)
 	r.glyphCache = make(map[glyphKey]*ebiten.Image)
 	if r.term != nil {
+		r.term.SetColors(r.theme.foreground, r.theme.background, r.theme.cursor)
+		r.term.SetPalette16(r.theme.ansi16)
 		r.term.RequestFullRedraw()
 	}
 }
@@ -980,17 +1009,23 @@ func (r *GUIRenderer) pollMouse() {
 		return
 	}
 	mx, my := ebiten.CursorPosition()
-	scale := ebiten.DeviceScaleFactor()
-	px := float32(float64(mx) * scale)
-	py := float32(float64(my) * scale)
-	col := int((float64(px) - float64(r.viewportPadX)) / float64(r.cellW))
-	row := int((float64(py) - float64(r.viewportPadY)) / float64(r.cellH))
+	px := float32(mx)
+	py := float32(my)
+	originX, originY := r.FramebufferOrigin()
+	col := int((float64(px) - float64(originX)) / float64(r.cellW))
+	row := int((float64(py) - float64(originY)) / float64(r.cellH))
 	mods := 0
-	if ebiten.IsKeyPressed(ebiten.KeyShift) {
+	if ebiten.IsKeyPressed(ebiten.KeyShift) || ebiten.IsKeyPressed(ebiten.KeyShiftLeft) || ebiten.IsKeyPressed(ebiten.KeyShiftRight) {
 		mods |= 1
 	}
-	if ebiten.IsKeyPressed(ebiten.KeyControl) {
+	if ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyControlLeft) || ebiten.IsKeyPressed(ebiten.KeyControlRight) {
 		mods |= 2
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyAlt) || ebiten.IsKeyPressed(ebiten.KeyAltLeft) || ebiten.IsKeyPressed(ebiten.KeyAltRight) {
+		mods |= 4
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyMeta) || ebiten.IsKeyPressed(ebiten.KeyMetaLeft) || ebiten.IsKeyPressed(ebiten.KeyMetaRight) {
+		mods |= 8
 	}
 	any := ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) || ebiten.IsMouseButtonPressed(ebiten.MouseButtonRight) || ebiten.IsMouseButtonPressed(ebiten.MouseButtonMiddle)
 
@@ -1017,7 +1052,16 @@ func (r *GUIRenderer) pollMouse() {
 	}
 	if mx != r.lastMouseX || my != r.lastMouseY {
 		r.lastMouseX, r.lastMouseY = mx, my
-		emit(2, 0)
+		held := 0
+		switch {
+		case ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft):
+			held = 1
+		case ebiten.IsMouseButtonPressed(ebiten.MouseButtonRight):
+			held = 2
+		case ebiten.IsMouseButtonPressed(ebiten.MouseButtonMiddle):
+			held = 3
+		}
+		emit(2, held)
 	}
 }
 

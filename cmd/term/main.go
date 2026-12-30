@@ -22,14 +22,60 @@ type appHost struct {
 	manager *pty.Manager
 	title   string
 	rend    *renderer.GUIRenderer
+	out     *ptyQueue
+}
+
+type ptyQueue struct {
+	mu   sync.Mutex
+	q    [][]byte
+	wake chan struct{}
+	m    *pty.Manager
+}
+
+func newPtyQueue(m *pty.Manager) *ptyQueue {
+	p := &ptyQueue{wake: make(chan struct{}, 1), m: m}
+	go p.loop()
+	return p
+}
+
+func (p *ptyQueue) enqueue(data []byte) {
+	if p == nil || len(data) == 0 {
+		return
+	}
+	cp := append([]byte(nil), data...)
+	p.mu.Lock()
+	p.q = append(p.q, cp)
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *ptyQueue) loop() {
+	for range p.wake {
+		for {
+			p.mu.Lock()
+			if len(p.q) == 0 {
+				p.mu.Unlock()
+				break
+			}
+			chunk := p.q[0]
+			p.q = p.q[1:]
+			p.mu.Unlock()
+			if p.m != nil {
+				_, _ = p.m.Write(chunk)
+			}
+		}
+	}
 }
 
 func (h *appHost) WritePty(data []byte) {
 	h.mu.Lock()
-	m := h.manager
+	out := h.out
 	h.mu.Unlock()
-	if m != nil {
-		_, _ = m.Write(data)
+	if out != nil {
+		out.enqueue(data)
 	}
 }
 
@@ -94,15 +140,19 @@ func main() {
 		log.Fatalf("failed to start pty: %v", err)
 	}
 	defer manager.Close()
+	out := newPtyQueue(manager)
 	host.mu.Lock()
 	host.manager = manager
+	host.out = out
 	host.mu.Unlock()
+	term.SetScrollbackLines(cfg.ScrollbackLines)
+	rend.SyncTheme(term)
 
 	cellW, cellH := rend.CellSize()
 	manager.Resize(uint16(height), uint16(width))
 	term.ResizePixels(width, height, cellW, cellH)
 
-	done := make(chan bool)
+	done := make(chan struct{})
 
 	curCols, curRows := width, height
 	rend.SetResizeHandler(func(cols, rows int) {
@@ -117,7 +167,30 @@ func main() {
 			return
 		}
 		term.ScrollToBottom()
-		_, _ = manager.Write(data)
+		out.enqueue(data)
+	}
+
+	var pendingPaste string
+	var pendingPasteAt time.Time
+	pasteText := func(text string) {
+		if text == "" {
+			return
+		}
+		rejected, _ := term.Paste(text, false)
+		if !rejected {
+			pendingPaste = ""
+			term.ScrollToBottom()
+			return
+		}
+		if pendingPaste == text && time.Since(pendingPasteAt) < 5*time.Second {
+			_, _ = term.Paste(text, true)
+			pendingPaste = ""
+			term.ScrollToBottom()
+			return
+		}
+		pendingPaste = text
+		pendingPasteAt = time.Now()
+		ebiten.SetWindowTitle("Gritty: paste again within 5s to confirm")
 	}
 
 	rend.SetKeyHandler(func(key ebiten.Key) {
@@ -132,13 +205,7 @@ func main() {
 			return
 		}
 		if (ctrlShift && key == ebiten.KeyV) || (super && key == ebiten.KeyV) {
-			text := clipboard.Read()
-			rejected, err := term.Paste(text, false)
-			if rejected {
-				_, _ = term.Paste(text, true)
-			}
-			_ = err
-			term.ScrollToBottom()
+			pasteText(clipboard.Read())
 			return
 		}
 
@@ -191,7 +258,8 @@ func main() {
 		if !ok {
 			return
 		}
-		send(term.EncodeKey(code, mods, "", 0))
+		unshifted, text := input.CharacterMeta(key, mods)
+		send(term.EncodeKey(code, mods, text, unshifted))
 	})
 
 	rend.SetRuneHandler(func(rn rune) {
@@ -200,7 +268,7 @@ func main() {
 			return
 		}
 		term.ScrollToBottom()
-		_, _ = manager.Write([]byte(string(rn)))
+		out.enqueue([]byte(string(rn)))
 	})
 
 	var scrollAccum float64
@@ -220,7 +288,7 @@ func main() {
 				lines = -lines
 			}
 			for i := 0; i < lines; i++ {
-				_, _ = manager.Write(seq)
+				out.enqueue(seq)
 			}
 			return
 		}
@@ -243,8 +311,8 @@ func main() {
 		tracking := term.MouseTracking()
 		if tracking && mods&input.ModShift == 0 {
 			cw, ch := rend.CellSize()
-			padX, padY := rend.Padding()
-			send(term.EncodeMouse(ev.Action, ev.Button, mods, ev.X, ev.Y, curCols*cw+2*padX, curRows*ch+2*padY, cw, ch, padX, padY, ev.AnyButton))
+			originX, originY := rend.FramebufferOrigin()
+			send(term.EncodeMouse(ev.Action, ev.Button, mods, ev.X, ev.Y, curCols*cw+2*originX, curRows*ch+2*originY, cw, ch, originX, originY, ev.AnyButton))
 			return
 		}
 		if ev.Button == 1 && ev.Action == 0 {
@@ -273,11 +341,7 @@ func main() {
 			}
 		}
 		if ev.Button == 3 && ev.Action == 0 {
-			text := clipboard.Read()
-			rejected, _ := term.Paste(text, false)
-			if rejected {
-				_, _ = term.Paste(text, true)
-			}
+			pasteText(clipboard.Read())
 		}
 	})
 
@@ -286,7 +350,7 @@ func main() {
 		for {
 			n, err := manager.Read(buf)
 			if err != nil {
-				done <- true
+				close(done)
 				return
 			}
 			if n > 0 {

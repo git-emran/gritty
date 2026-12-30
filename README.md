@@ -135,6 +135,8 @@ copy-on-select = true
 
 `theme` accepts `system`, `dark`, or `light`. `TERM_THEME` still overrides the theme when set.
 
+OSC 52 clipboard reads are disabled by default. Paste of text that can inject commands is blocked until the same paste is repeated within 5 seconds.
+
 ### Packaging for macOS
 
 To create a native `Gritty.app` requires Ebitengine

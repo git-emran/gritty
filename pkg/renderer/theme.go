@@ -88,16 +88,18 @@ func detectDarkMode() bool {
 	}
 
 	if runtime.GOOS == "linux" {
+		scheme := ""
 		if out, err := exec.Command("gsettings", "get", "org.gnome.desktop.interface", "color-scheme").Output(); err == nil {
-			if strings.Contains(strings.ToLower(string(out)), "dark") {
+			scheme = strings.ToLower(string(out))
+			if strings.Contains(scheme, "dark") {
 				return true
-			}
-			if strings.Contains(strings.ToLower(string(out)), "light") {
-				return false
 			}
 		}
 		if theme := strings.ToLower(os.Getenv("GTK_THEME")); strings.Contains(theme, "dark") {
 			return true
+		}
+		if strings.Contains(scheme, "light") || strings.Contains(scheme, "default") {
+			return false
 		}
 	}
 

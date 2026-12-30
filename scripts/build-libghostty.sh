@@ -34,7 +34,14 @@ trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "Downloading ${URL}"
 curl -fsSL -o "$WORKDIR/$TARBALL" "$URL"
-echo "${SHA256}  $WORKDIR/$TARBALL" | sha256sum -c -
+if command -v sha256sum >/dev/null 2>&1; then
+  echo "${SHA256}  $WORKDIR/$TARBALL" | sha256sum -c -
+elif command -v shasum >/dev/null 2>&1; then
+  echo "${SHA256}  $WORKDIR/$TARBALL" | shasum -a 256 -c -
+else
+  echo "sha256sum or shasum is required to verify the libghostty-vt tarball" >&2
+  exit 1
+fi
 
 tar -xzf "$WORKDIR/$TARBALL" -C "$WORKDIR"
 mkdir -p "$PREFIX"

@@ -88,6 +88,29 @@ func TestResizeKeepsText(t *testing.T) {
 	}
 }
 
+func TestDECCOLMSnapshotDoesNotOverflow(t *testing.T) {
+	term := NewTerminal(80, 24)
+	defer term.Close()
+	NewParser(term).Process([]byte("\x1b[?40h\x1b[?3hhello"))
+	term.Lock()
+	defer term.Unlock()
+	if term.Width < 80 {
+		t.Fatalf("width = %d", term.Width)
+	}
+	if len(term.Grid) == 0 || len(term.Grid[0]) != term.Width {
+		t.Fatalf("grid width mismatch: grid=%d term=%d", len(term.Grid[0]), term.Width)
+	}
+}
+
+func TestCtrlCEncoding(t *testing.T) {
+	term := NewTerminal(20, 4)
+	defer term.Close()
+	got := term.EncodeKey(22, 2, "c", 'c') // Ghostty KEY_C, Ctrl
+	if string(got) != "\x03" {
+		t.Fatalf("legacy ctrl-c = %q", got)
+	}
+}
+
 func TestSelectionCopy(t *testing.T) {
 	term := NewTerminal(20, 3)
 	defer term.Close()

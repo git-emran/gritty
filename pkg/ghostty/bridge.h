@@ -21,7 +21,7 @@ enum {
 };
 
 typedef struct {
-  uint8_t utf8[24];
+  uint8_t utf8[64];
   uint8_t utf8_len;
   uint8_t width;
   uint8_t flags;
@@ -61,7 +61,9 @@ int gritty_term_set_colors(gritty_term *t,
                            uint8_t fg_r, uint8_t fg_g, uint8_t fg_b,
                            uint8_t bg_r, uint8_t bg_g, uint8_t bg_b,
                            uint8_t cur_r, uint8_t cur_g, uint8_t cur_b);
-int gritty_term_snapshot(gritty_term *t, gritty_frame *frame);
+int gritty_term_set_palette16(gritty_term *t, const uint8_t *rgb48);
+int gritty_term_size(gritty_term *t, uint16_t *cols, uint16_t *rows);
+int gritty_term_snapshot(gritty_term *t, gritty_frame *frame, size_t cell_cap, size_t row_cap);
 int gritty_term_plain(gritty_term *t, uint8_t **out, size_t *out_len);
 void gritty_bytes_free(uint8_t *ptr, size_t len);
 void gritty_malloc_free(void *ptr);

@@ -54,6 +54,7 @@ type Terminal struct {
 	PendingScroll int
 	ForceRedraw   bool
 	UseAltScreen  bool
+	cursorInView  bool
 
 	host ghostty.Host
 	vt   *ghostty.Terminal
@@ -133,6 +134,7 @@ func (t *Terminal) syncLocked() {
 	} else if t.ViewOffset == 0 {
 		t.ViewOffset = 1
 	}
+	t.cursorInView = frame.CursorInView
 	if frame.CursorInView {
 		t.Cursor = Cursor{X: frame.CursorX, Y: frame.CursorY}
 	}
@@ -323,7 +325,7 @@ func (t *Terminal) ViewRow(y int) []Cell {
 }
 
 func (t *Terminal) CursorViewPosition() (x int, y int, ok bool) {
-	if t.Cursor.Y < 0 || t.Cursor.Y >= t.Height {
+	if !t.cursorInView || t.Cursor.Y < 0 || t.Cursor.Y >= t.Height {
 		return 0, 0, false
 	}
 	return t.Cursor.X, t.Cursor.Y, true
@@ -391,12 +393,37 @@ func (t *Terminal) HyperlinkAt(x, y int) string {
 func (t *Terminal) SetColors(fg, bg, cursor [3]uint8) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.vt == nil {
+		return
+	}
 	t.vt.SetColors(fg, bg, cursor)
+}
+
+func (t *Terminal) SetPalette16(palette [16][3]uint8) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.vt == nil {
+		return
+	}
+	t.vt.SetPalette16(palette)
+}
+
+func (t *Terminal) SetScrollbackLines(n int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.vt == nil {
+		return
+	}
+	t.MaxScrollback = n
+	t.vt.SetScrollbackLines(n)
 }
 
 func (t *Terminal) Compress() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.vt == nil {
+		return
+	}
 	t.vt.Compress()
 }
 

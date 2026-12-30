@@ -108,6 +108,26 @@ func MapEbitenKey(k ebiten.Key) (int, bool) {
 	return 0, false
 }
 
+// CharacterMeta returns the unshifted codepoint and text for a character key.
+func CharacterMeta(k ebiten.Key, mods int) (rune, string) {
+	shift := mods&ModShift != 0
+	if k >= ebiten.KeyA && k <= ebiten.KeyZ {
+		base := rune('a' + (k - ebiten.KeyA))
+		if shift {
+			return base, string(base - 32)
+		}
+		return base, string(base)
+	}
+	if k >= ebiten.Key0 && k <= ebiten.Key9 {
+		base := rune('0' + (k - ebiten.Key0))
+		return base, string(base)
+	}
+	if k == ebiten.KeySpace {
+		return ' ', " "
+	}
+	return 0, ""
+}
+
 func CurrentMods() int {
 	mods := 0
 	if ebiten.IsKeyPressed(ebiten.KeyShiftLeft) || ebiten.IsKeyPressed(ebiten.KeyShiftRight) {

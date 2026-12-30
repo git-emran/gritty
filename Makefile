@@ -1,14 +1,20 @@
-.PHONY: run build build-mac clean
+.PHONY: run build build-mac clean deps test bench
+
+PREFIX ?= $(CURDIR)/.deps/ghostty-vt
+
+# Build libghostty-vt if needed
+deps:
+	./scripts/build-libghostty.sh
 
 # Run directly (for development)
-run:
+run: deps
 	go run ./cmd/term
 
 # Build raw binary
-build:
+build: deps
 	CGO_CFLAGS="-Wno-deprecated-declarations" go build -o term ./cmd/term
 
-# Build macOS .app bundle — produces Gritty.app in the project root
+# Build macOS .app bundle, produces Gritty.app in the project root
 build-mac: build
 	mkdir -p Gritty.app/Contents/MacOS
 	mkdir -p Gritty.app/Contents/Resources
@@ -26,6 +32,12 @@ build-mac: build
 	@echo '</dict>' >> Gritty.app/Contents/Info.plist
 	@echo '</plist>' >> Gritty.app/Contents/Info.plist
 	cp assets/icon.png Gritty.app/Contents/Resources/icon.png
+
+test: deps
+	go test ./...
+
+bench: deps
+	go test ./pkg/emulator -bench=BenchmarkParserThroughput -benchmem -count=3
 
 # Remove build artifacts
 clean:

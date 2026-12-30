@@ -14,10 +14,10 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/gomono"
 	"golang.org/x/image/font/gofont/gomonobold"
 	"golang.org/x/image/font/gofont/gomonobolditalic"
 	"golang.org/x/image/font/gofont/gomonoitalic"
-	"golang.org/x/image/font/gofont/gomono"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 )
@@ -26,6 +26,7 @@ type GUIRenderer struct {
 	framebuffer *ebiten.Image
 	backbuffer  *ebiten.Image
 	glyphCache  map[glyphKey]*ebiten.Image
+	fallback    font.Face
 	whitePixel  *ebiten.Image
 
 	width  int
@@ -62,19 +63,30 @@ type GUIRenderer struct {
 	keyHandler    func(key ebiten.Key)
 	runeHandler   func(rn rune)
 	wheelHandler  func(dx, dy float64)
+	mouseHandler  func(ev MouseEvent)
+	lastMouseX    int
+	lastMouseY    int
 
 	changedCells []drawJob
+	selecting    bool
+	selStartX    int
+	selStartY    int
 
 	term *emulator.Terminal
 }
 
 type cellSnapshot struct {
 	char      rune
+	text      string
 	fg        emulator.Color
 	bg        emulator.Color
 	bold      bool
 	italic    bool
 	underline bool
+	faint     bool
+	strike    bool
+	selected  bool
+	wide      bool
 }
 
 type drawJob struct {
@@ -84,8 +96,20 @@ type drawJob struct {
 }
 
 type glyphKey struct {
-	char  rune
+	text  string
 	style uint8
+}
+
+// MouseEvent is a GUI pointer event in framebuffer pixels.
+type MouseEvent struct {
+	Action    int
+	Button    int
+	X         float32
+	Y         float32
+	Col       int
+	Row       int
+	Mods      int
+	AnyButton bool
 }
 
 func maxInt(a, b int) int {
@@ -335,11 +359,27 @@ func measureCell(face font.Face) (cellW, cellH, baseline int) {
 }
 
 func NewGUIRenderer(title string, cols, rows int) (*GUIRenderer, error) {
+	return NewGUIRendererWithOptions(title, cols, rows, 13, 12)
+}
+
+func NewGUIRendererWithOptions(title string, cols, rows int, fontSize float64, pad int) (*GUIRenderer, error) {
 	scale := ebiten.DeviceScaleFactor()
-	faces := loadFontFaces(12, 96*scale)
+	if fontSize < 8 {
+		fontSize = 13
+	}
+	faces := loadFontFaces(fontSize, 96*scale)
+	fallback := loadFontFace(systemFontDirs(), []string{
+		"NotoSansMono-Regular.ttf",
+		"NotoSansSymbols-Regular.ttf",
+		"DejaVuSans.ttf",
+		"NotoColorEmoji.ttf",
+	}, fontSize, 96*scale)
 	cellW, cellH, baseline := measureCell(faces.regular)
-	padX := maxInt(cellW, 12)
-	padY := maxInt(cellH/2, 12)
+	if pad < 4 {
+		pad = 12
+	}
+	padX := maxInt(cellW, pad)
+	padY := maxInt(cellH/2, pad)
 
 	fb := ebiten.NewImage(cols*cellW, rows*cellH)
 	bb := ebiten.NewImage(cols*cellW, rows*cellH)
@@ -352,6 +392,7 @@ func NewGUIRenderer(title string, cols, rows int) (*GUIRenderer, error) {
 		framebuffer:       fb,
 		backbuffer:        bb,
 		glyphCache:        make(map[glyphKey]*ebiten.Image),
+		fallback:          fallback,
 		whitePixel:        wp,
 		width:             cols,
 		height:            rows,
@@ -447,16 +488,13 @@ func (r *GUIRenderer) Update() error {
 			ebiten.KeyF7, ebiten.KeyF8, ebiten.KeyF9, ebiten.KeyF10, ebiten.KeyF11, ebiten.KeyF12,
 		}
 
-		ctrlPressed := ebiten.IsKeyPressed(ebiten.KeyControl) || ebiten.IsKeyPressed(ebiten.KeyControlLeft) || ebiten.IsKeyPressed(ebiten.KeyControlRight)
-		if ctrlPressed {
-			keys = append(keys,
-				ebiten.KeyA, ebiten.KeyB, ebiten.KeyC, ebiten.KeyD, ebiten.KeyE, ebiten.KeyF, ebiten.KeyG,
-				ebiten.KeyH, ebiten.KeyI, ebiten.KeyJ, ebiten.KeyK, ebiten.KeyL, ebiten.KeyM, ebiten.KeyN,
-				ebiten.KeyO, ebiten.KeyP, ebiten.KeyQ, ebiten.KeyR, ebiten.KeyS, ebiten.KeyT, ebiten.KeyU,
-				ebiten.KeyV, ebiten.KeyW, ebiten.KeyX, ebiten.KeyY, ebiten.KeyZ,
-				ebiten.KeySpace,
-			)
-		}
+		keys = append(keys,
+			ebiten.KeyA, ebiten.KeyB, ebiten.KeyC, ebiten.KeyD, ebiten.KeyE, ebiten.KeyF, ebiten.KeyG,
+			ebiten.KeyH, ebiten.KeyI, ebiten.KeyJ, ebiten.KeyK, ebiten.KeyL, ebiten.KeyM, ebiten.KeyN,
+			ebiten.KeyO, ebiten.KeyP, ebiten.KeyQ, ebiten.KeyR, ebiten.KeyS, ebiten.KeyT, ebiten.KeyU,
+			ebiten.KeyV, ebiten.KeyW, ebiten.KeyX, ebiten.KeyY, ebiten.KeyZ,
+			ebiten.KeySpace,
+		)
 
 		for _, k := range keys {
 			if inpututil.IsKeyJustPressed(k) || inpututil.KeyPressDuration(k) > 30 && inpututil.KeyPressDuration(k)%2 == 0 {
@@ -464,6 +502,8 @@ func (r *GUIRenderer) Update() error {
 			}
 		}
 	}
+
+	r.pollMouse()
 
 	// Dynamic scaling and resize handling
 	scale := ebiten.DeviceScaleFactor()
@@ -554,15 +594,30 @@ func (r *GUIRenderer) glyphFace(style uint8) font.Face {
 	return r.faceRegular
 }
 
-func (r *GUIRenderer) getGlyph(char rune, style uint8) *ebiten.Image {
-	key := glyphKey{char: char, style: style}
+func (r *GUIRenderer) getGlyph(text string, style uint8) *ebiten.Image {
+	if text == "" {
+		text = " "
+	}
+	key := glyphKey{text: text, style: style}
 	if img, ok := r.glyphCache[key]; ok {
 		return img
 	}
 
-	img := image.NewRGBA(image.Rect(0, 0, r.cellW, r.cellH))
-
 	face := r.glyphFace(style)
+	if face != nil {
+		if _, ok := face.GlyphAdvance(firstRune(text)); !ok && r.fallback != nil {
+			face = r.fallback
+		}
+	}
+
+	width := r.cellW
+	if len([]rune(text)) > 0 && r.faceRegular != nil {
+		if adv := font.MeasureString(face, text).Ceil(); adv > width {
+			width = adv
+		}
+	}
+	img := image.NewRGBA(image.Rect(0, 0, width, r.cellH))
+
 	if face != nil {
 		d := font.Drawer{
 			Dst:  img,
@@ -570,12 +625,19 @@ func (r *GUIRenderer) getGlyph(char rune, style uint8) *ebiten.Image {
 			Face: face,
 		}
 		d.Dot = fixed.P(0, r.glyphBaseline)
-		d.DrawString(string(char))
+		d.DrawString(text)
 	}
 
 	eImg := ebiten.NewImageFromImage(img)
 	r.glyphCache[key] = eImg
 	return eImg
+}
+
+func firstRune(text string) rune {
+	for _, r := range text {
+		return r
+	}
+	return ' '
 }
 
 func (r *GUIRenderer) renderTerm(t *emulator.Terminal) bool {
@@ -655,13 +717,22 @@ func (r *GUIRenderer) renderTerm(t *emulator.Terminal) bool {
 				char = ' '
 			}
 
+			text := cell.Grapheme
+			if text == "" && char != ' ' {
+				text = string(char)
+			}
 			snap := cellSnapshot{
 				char:      char,
+				text:      text,
 				fg:        cell.FgColor,
 				bg:        cell.BgColor,
 				bold:      cell.Bold,
 				italic:    cell.Italic,
 				underline: cell.Underline,
+				faint:     cell.Faint,
+				strike:    cell.Strike,
+				selected:  cell.Selected,
+				wide:      cell.Wide,
 			}
 
 			if forceFull || snap != r.prevBuffer[y][x] {
@@ -714,46 +785,63 @@ func (r *GUIRenderer) drawCellGPU(x, y int, snap cellSnapshot) {
 	px := float64(x * r.cellW)
 	py := float64(y * r.cellH)
 
-	// Background
 	bg := r.resolveColor(snap.bg, false, false)
+	fg := r.resolveColor(snap.fg, true, snap.bold)
+	if snap.selected {
+		bg, fg = fg, bg
+	}
+	if snap.faint {
+		fg.R = uint8((int(fg.R) + int(bg.R)) / 2)
+		fg.G = uint8((int(fg.G) + int(bg.G)) / 2)
+		fg.B = uint8((int(fg.B) + int(bg.B)) / 2)
+	}
+
+	cellW := r.cellW
+	if snap.wide {
+		cellW = r.cellW * 2
+	}
 	opts := &ebiten.DrawImageOptions{}
-	opts.GeoM.Scale(float64(r.cellW), float64(r.cellH))
+	opts.GeoM.Scale(float64(cellW), float64(r.cellH))
 	opts.GeoM.Translate(px, py)
 	opts.ColorScale.ScaleWithColor(bg)
 	opts.CompositeMode = ebiten.CompositeModeCopy
 	r.framebuffer.DrawImage(r.whitePixel, opts)
 
-	if snap.char == ' ' || r.faceRegular == nil {
-		return
+	text := snap.text
+	if text == "" {
+		text = string(snap.char)
 	}
-
-	// Foreground
-	fg := r.resolveColor(snap.fg, true, snap.bold)
-	style := uint8(0)
-	if snap.bold {
-		style |= 0x1
+	if text != "" && text != " " && r.faceRegular != nil {
+		style := uint8(0)
+		if snap.bold {
+			style |= 0x1
+		}
+		if snap.italic {
+			style |= 0x2
+		}
+		glyph := r.getGlyph(text, style)
+		opts = &ebiten.DrawImageOptions{}
+		opts.GeoM.Translate(px, py)
+		opts.ColorScale.ScaleWithColor(fg)
+		r.framebuffer.DrawImage(glyph, opts)
 	}
-	if snap.italic {
-		style |= 0x2
-	}
-	glyph := r.getGlyph(snap.char, style)
-
-	opts = &ebiten.DrawImageOptions{}
-	opts.GeoM.Translate(px, py)
-	opts.ColorScale.ScaleWithColor(fg)
-	r.framebuffer.DrawImage(glyph, opts)
 
 	if snap.underline {
 		lineY := py + float64(r.cellH-2)
-		if lineY < py {
-			lineY = py
-		}
 		uOpts := &ebiten.DrawImageOptions{}
-		uOpts.GeoM.Scale(float64(r.cellW), 1)
+		uOpts.GeoM.Scale(float64(cellW), 1)
 		uOpts.GeoM.Translate(px, lineY)
 		uOpts.ColorScale.ScaleWithColor(fg)
 		uOpts.CompositeMode = ebiten.CompositeModeSourceOver
 		r.framebuffer.DrawImage(r.whitePixel, uOpts)
+	}
+	if snap.strike {
+		lineY := py + float64(r.cellH/2)
+		sOpts := &ebiten.DrawImageOptions{}
+		sOpts.GeoM.Scale(float64(cellW), 1)
+		sOpts.GeoM.Translate(px, lineY)
+		sOpts.ColorScale.ScaleWithColor(fg)
+		r.framebuffer.DrawImage(r.whitePixel, sOpts)
 	}
 }
 
@@ -846,8 +934,6 @@ func (r *GUIRenderer) ansi256Color(idx uint8) color.RGBA {
 	return color.RGBA{R: gray, G: gray, B: gray, A: 255}
 }
 
-
-
 func (r *GUIRenderer) RenderCh() <-chan struct{} {
 	return r.renderCh
 }
@@ -875,6 +961,64 @@ func (r *GUIRenderer) SetRuneHandler(h func(rn rune)) {
 
 func (r *GUIRenderer) SetWheelHandler(h func(dx, dy float64)) {
 	r.wheelHandler = h
+}
+
+func (r *GUIRenderer) SetMouseHandler(h func(ev MouseEvent)) {
+	r.mouseHandler = h
+}
+
+func (r *GUIRenderer) CellSize() (int, int) {
+	return r.cellW, r.cellH
+}
+
+func (r *GUIRenderer) Padding() (int, int) {
+	return r.viewportPadX, r.viewportPadY
+}
+
+func (r *GUIRenderer) pollMouse() {
+	if r.mouseHandler == nil {
+		return
+	}
+	mx, my := ebiten.CursorPosition()
+	scale := ebiten.DeviceScaleFactor()
+	px := float32(float64(mx) * scale)
+	py := float32(float64(my) * scale)
+	col := int((float64(px) - float64(r.viewportPadX)) / float64(r.cellW))
+	row := int((float64(py) - float64(r.viewportPadY)) / float64(r.cellH))
+	mods := 0
+	if ebiten.IsKeyPressed(ebiten.KeyShift) {
+		mods |= 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyControl) {
+		mods |= 2
+	}
+	any := ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) || ebiten.IsMouseButtonPressed(ebiten.MouseButtonRight) || ebiten.IsMouseButtonPressed(ebiten.MouseButtonMiddle)
+
+	emit := func(action, button int) {
+		r.mouseHandler(MouseEvent{Action: action, Button: button, X: px, Y: py, Col: col, Row: row, Mods: mods, AnyButton: any})
+	}
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		emit(0, 1)
+	}
+	if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonLeft) {
+		emit(1, 1)
+	}
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
+		emit(0, 2)
+	}
+	if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonRight) {
+		emit(1, 2)
+	}
+	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonMiddle) {
+		emit(0, 3)
+	}
+	if inpututil.IsMouseButtonJustReleased(ebiten.MouseButtonMiddle) {
+		emit(1, 3)
+	}
+	if mx != r.lastMouseX || my != r.lastMouseY {
+		r.lastMouseX, r.lastMouseY = mx, my
+		emit(2, 0)
+	}
 }
 
 func (r *GUIRenderer) Close() {

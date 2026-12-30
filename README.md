@@ -1,29 +1,34 @@
 # Gritty
 
-Gritty is a high-performance terminal emulator built in Go, designed for speed and visual excellence. It leverages the [Ebitengine](https://ebitengine.org/) game engine for GPU-accelerated rendering and features a custom-built terminal emulator and PTY manager.
+Gritty is a high-performance terminal emulator built in Go, designed for speed and visual excellence. It leverages the [Ebitengine](https://ebitengine.org/) game engine for GPU-accelerated rendering, [libghostty-vt](https://lib.ghostty.org/vt/) for VT parsing and screen state, and a PTY manager for the shell.
 
 ![Gritty](https://github.com/user-attachments/assets/dae15339-65bb-49f6-8e0f-975287b9c9ac)
 
 ## Features
 
-- **Blazing Fast Rendering**: Custom raster-based renderer with dirty-region tracking to minimize CPU usage.
-- **GPU-Accelerated Glyph Cache**: Efficient rendering of text using a dynamic glyph cache.
-- **Nerd Font Support**: Full support for Nerd Fonts and modern typography.
-- **Adaptive Theming**: Automatically detects system dark mode and adjusts themes accordingly.
-- **Neovim-Friendly VT Support**: Scroll regions (DECSTBM), alternate-screen buffer restore, italic/underline rendering, and Ctrl/F-key input mapping for TUIs.
-- **Smooth Scrolling**: Optimized scroll performance with alternate-screen handling (e.g., for `vim`, `less`).
+- **libghostty-vt core**: VT parsing, Unicode graphemes, scrollback, alternate screen, and resize reflow come from Ghostty's embeddable terminal library.
+- **Blazing Fast Rendering**: Dirty-region GPU rendering with a glyph cache.
+- **Truecolor and modern SGR**: 24-bit color, bold, italic, faint, inverse, underline, and strikethrough.
+- **Unicode and emoji cells**: Grapheme clusters and wide characters are taken from libghostty, with font fallback for missing glyphs.
+- **OSC 8 hyperlinks**: Ctrl+click opens a link in the system browser.
+- **Clipboard**: Mouse selection, copy-on-select, Ctrl+Shift+C / Ctrl+Shift+V, middle-click paste, and OSC 52.
+- **Mouse reporting**: Programs that enable mouse tracking receive SGR or legacy mouse events. Hold Shift to select text instead.
+- **Nerd Font Support**: Prefers installed Nerd Fonts, then system monospace fonts.
+- **Adaptive Theming**: Detects system dark mode, including GNOME `color-scheme` on Linux.
+- **Config file**: `~/.config/gritty/config` for font size, theme, padding, and scrollback.
+- **Neovim-Friendly VT Support**: Application cursor keys, scroll regions, alternate screen, and function keys are handled by libghostty.
 - **macOS Integration**: Easily packageable as a native `.app` bundle.
 
 ## Architecture
 
-Gritty uses a layered terminal-emulator architecture. Input starts in the GUI layer, flows through the PTY bridge into the shell, and the shell output returns through the ANSI parser into the in-memory terminal model. The renderer then paints that model to the screen using GPU-backed buffers.
+Gritty uses a layered terminal-emulator architecture. Input starts in the GUI layer, flows through the PTY bridge into the shell, and the shell output returns through libghostty-vt into the terminal model. The renderer then paints a snapshot of that model using GPU-backed buffers.
 
 ```mermaid
 graph TD
     User([User Input]) --> Renderer[Renderer - pkg/renderer]
     Renderer --> |Input Events| PTY[PTY Manager - pkg/pty]
-    PTY --> |Shell Stream| Parser[ANSI Parser - pkg/emulator]
-    Parser --> |State Updates| Term[Terminal State - pkg/emulator]
+    PTY --> |Shell Stream| Parser[libghostty-vt - pkg/ghostty]
+    Parser --> |State Updates| Term[Terminal Snapshot - pkg/emulator]
     Term --> |Grid Snapshot| Renderer
     Renderer --> |Draw| Screen(OS Window)
 ```
@@ -31,15 +36,20 @@ graph TD
 ### System Design
 
 - `cmd/term` is the composition root. It creates the renderer, terminal model, parser, and PTY manager, then wires keyboard, mouse wheel, resize, and shell I/O together.
-- `pkg/emulator` is the terminal state machine. It owns the screen grid, cursor, scrollback buffer, dirty-row tracking, alternate-screen mode, and ANSI/VT parsing.
+- `pkg/ghostty` is the CGO bridge to libghostty-vt. It owns the VT parser, screen, scrollback, key and mouse encoders, and effect callbacks.
+- `pkg/emulator` is the facade used by the renderer. It snapshots libghostty state into a cell grid and keeps the previous Terminal API stable.
 - `pkg/renderer` is the presentation layer. It translates terminal cells into pixels, handles theme and color resolution, caches glyphs, and manages the Ebiten game loop.
 - `pkg/pty` is the operating-system boundary. It starts the shell under a pseudo-terminal, resizes it when the viewport changes, and exposes read/write methods for streaming bytes.
 
 ### Folder Guide
 
 - `cmd/term/main.go`: Desktop app entry point and dependency wiring.
-- `pkg/emulator/parser.go`: ANSI/escape-sequence parser that mutates terminal state.
-- `pkg/emulator/terminal.go`: Core terminal data model and viewport/scrollback behavior.
+- `pkg/ghostty/`: CGO bindings and C snapshot helpers for libghostty-vt 1.1.0.
+- `pkg/emulator/parser.go`: Feeds pty bytes into libghostty.
+- `pkg/emulator/terminal.go`: Renderer-facing terminal facade, scrollback viewport, selection, and paste.
+- `pkg/config/`: User config loader.
+- `pkg/clipboard/`: System clipboard helpers.
+- `scripts/build-libghostty.sh`: Downloads and builds libghostty-vt.
 - `pkg/renderer/gui.go`: Ebiten-based GUI renderer, input polling, drawing, and color handling.
 - `pkg/renderer/theme.go`: Theme definitions and system appearance detection.
 - `pkg/renderer/renderer.go`: Secondary renderer abstraction for the tcell/TUI implementation.
@@ -68,10 +78,32 @@ graph TD
 ### Prerequisites
 
 - **Go**: Version 1.25 or later.
-- **Dependencies**:
+- **Zig**: 0.17.x, required to build libghostty-vt from source. Linux and FreeBSD have no official prebuilt libghostty-vt packages.
+- **C toolchain**: a C compiler for CGO, plus the usual Ebitengine system libraries (X11/OpenGL on Linux).
+- **Go modules**:
   - `ebitengine/v2`
   - `creack/pty`
   - `golang.org/x/image`
+
+### libghostty-vt
+
+Gritty vendors no copy of libghostty. `make deps` downloads the official 1.1.0 source tarball, checks its SHA-256, and installs a static library into `.deps/ghostty-vt`.
+
+```bash
+# Install Zig 0.17.x, then:
+make deps
+```
+
+Manual equivalent:
+
+```bash
+curl -LO https://release.files.ghostty.org/libghostty-vt/1.1.0/libghostty-vt-1.1.0.tar.gz
+tar -xzf libghostty-vt-1.1.0.tar.gz
+cd libghostty-vt-1.1.0
+zig build -Doptimize=ReleaseFast --prefix "$PWD/../.deps/ghostty-vt"
+```
+
+Use the release tarball from `release.files.ghostty.org`, not the GitHub archive for a tag. The GitHub archive builds the Ghostty app unless `-Demit-lib-vt` is passed.
 
 ### Running for Development
 
@@ -87,6 +119,22 @@ To build a standalone binary:
 make build
 ```
 
+The binary is statically linked against libghostty-vt, so Zig is only needed at build time.
+
+### Config
+
+Create `~/.config/gritty/config`:
+
+```
+font-size = 13
+theme = system
+scrollback-lines = 10000
+padding = 12
+copy-on-select = true
+```
+
+`theme` accepts `system`, `dark`, or `light`. `TERM_THEME` still overrides the theme when set.
+
 ### Packaging for macOS
 
 To create a native `Gritty.app` requires Ebitengine
@@ -101,16 +149,23 @@ Gritty includes a Python-based verification script to test terminal capabilities
 
 ```bash
 python3 verify_terminal.py
-
 ```
 
 The verification script also exercises TUI-critical sequences used heavily by Neovim, including scroll regions, alternate screen, and text styling.
+
+Unit tests cover libghostty integration for truecolor, alternate screen, scrollback, OSC 8 hyperlinks, resize, and selection:
+
+```bash
+make test
+```
 
 
 ## Troubleshooting
 
 - **Fonts**: If icons don't appear correctly, ensure you have a [Nerd Font](https://www.nerdfonts.com/) installed and that it's being picked up by the system.
-- **Performance**: High CPU usage may occur if the terminal is flooded with output. Dirty-region tracking helps, but extremely high-throughput streams are still being optimized.
+- **Zig version**: libghostty-vt 1.1.0 builds only with Zig 0.17.x.
+- **Clipboard**: On Linux, install `xclip` or `wl-clipboard` so copy and paste can reach the system clipboard.
+- **Performance**: Dirty-region tracking is still used. libghostty handles high-throughput VT streams and compresses idle scrollback.
 
 ## Contribution
 
@@ -159,7 +214,7 @@ Contributions should preserve the existing separation between orchestration, ter
 
 ### Testing And Verification
 
-- Run `go test ./...` for build and package verification.
+- Run `make test` for build and package verification. `make deps` must succeed first so CGO can find libghostty-vt.
 - Use `python3 verify_terminal.py` when changing colors, fonts, glyph rendering, or ANSI behavior that is easier to validate visually.
 - Manually test common shell flows after UI or input changes: typing, resizing, scrollback, `vim`, `less`, and colored output such as `ls --color`.
 - If a change is platform-specific, call that out clearly in the README update, issue, or pull request description.
